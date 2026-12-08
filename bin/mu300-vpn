@@ -1615,6 +1615,23 @@ NFT
 
 killswitch_off() { nft delete table inet mu300_vpn 2>/dev/null || true; }
 
+# flows_reset: the flows fw4's software flowtable carries are dropped from it, so their next packets take the
+# forward hook again. An offloaded flow skips netfilter's forward hook: a connection a client opened while the VPN was
+# off went on past the kill switch, with its drop counter at 0, for as long as it ran (mu300-linux #527, on an F50).
+# A route change ends offloaded flows (the flowtable checks their route), so the tunnel's routing takes them once it
+# is up - but the kill switch on its own changes no route: at guard (the bearer coming up), in the seconds before the
+# engine routes, and for as long as an engine that does not come up leaves only the kill switch. A firewall reload
+# replaces fw4's table and with it the flowtable, which ends every flow in it; they go on in the slow path, where the
+# kill switch drops them, and since it sits before fw4's "flow add" (priority filter - 5) they are not offloaded
+# again while it is up. Only with a flowtable to empty: no reload otherwise.
+flows_reset() {
+    command -v fw4 >/dev/null 2>&1 || return 0
+    nft list flowtables 2>/dev/null | grep -q 'flowtable' || return 0
+    if [ -x /etc/init.d/firewall ]; then /etc/init.d/firewall reload >/dev/null 2>&1; else fw4 -q reload >/dev/null 2>&1; fi ||
+        echo "could not empty the firewall's flowtable: connections offloaded before may keep leaving outside the VPN until they close" >&2
+    return 0
+}
+
 # The kill switch only stops traffic; nothing here lets any through, and on OpenWrt nothing else does either
 # unless the tunnel is in a firewall zone. fw4's forward chain is policy drop and sends lan traffic to
 # forward_lan, which accepts towards the wan zone's devices and towards lan - and $TUN is in neither, so a
@@ -2704,6 +2721,8 @@ case "${1:-status}" in
         # replaced in one nft transaction, so a restart never has a moment without it. Only ENABLE=0 and mu300-vpn
         # off take it down; the service stop leaves it, so a stopped or crashed engine never leaks.
         if [ "$KILL_SWITCH" = 1 ]; then killswitch_on || { echo "could not put up the kill switch" >&2; exit 1; }
+            # connections offloaded before it (the VPN was off) would go on past it: see flows_reset
+            flows_reset
         # without it, one left from before KILL_SWITCH=0 comes down now: the server names are looked up below, and
         # only a kill switch that is wanted gets a resolve window
         else killswitch_off; fi
@@ -2760,7 +2779,7 @@ case "${1:-status}" in
         drv_start ;;
     # guard: before the modem's bearer comes up (mobile-data calls it), so a VPN with the kill switch is never
     # without it at boot, before the service has started
-    guard) if [ "$ENABLE" = 1 ] && [ "$KILL_SWITCH" = 1 ]; then killswitch_on; fi ;;
+    guard) if [ "$ENABLE" = 1 ] && [ "$KILL_SWITCH" = 1 ]; then killswitch_on && flows_reset; fi ;;
     # off: the switch to 0 and the service stopped first, so no engine is running when the kill switch comes down
     off|stop)
         set_enable 0 || echo "could not write ENABLE=0 to $CONF" >&2
