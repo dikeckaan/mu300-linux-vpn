@@ -967,3 +967,36 @@ class UseWhileOn(Base):
             self.assertEqual(self.vpn(shell, 'profile', 'check', '../x').returncode, 2)
             self.assertEqual(self.vpn(shell, 'profile', 'check').returncode, 2)
             self.no_secret(r.stdout, r.stderr)
+
+
+class FlowtableReset(Base):
+    """fw4's software flowtable carries offloaded flows past the forward hook, so a connection a client opened while
+    the VPN was off kept leaving on the bearer with the kill switch up (mu300-linux #527, measured on an F50).
+    flows_reset empties the flowtable with a firewall reload whenever the kill switch goes up (run, guard)."""
+
+    def test_reloads_the_firewall_only_with_a_flowtable(self):
+        for shell in self.each_shell():
+            for listing, called in (('table inet fw4 {\\n\\tflowtable ft {\\n\\t}\\n}', True), ('', False)):
+                (self.tmp / 'fw4.log').unlink(missing_ok=True)
+                self.stub('nft', f'[ "$1 $2" = "list flowtables" ] && printf "{listing}\\n"; exit 0')
+                self.stub('fw4', 'echo "$*" >> "$STUBLOG/fw4.log"')
+                r = self.lib(shell, 'flows_reset; echo rc=$?')
+                self.assertIn('rc=0', r.stdout, r.stderr)
+                log = (self.tmp / 'fw4.log').read_text() if (self.tmp / 'fw4.log').exists() else ''
+                self.assertEqual(log.split(), ['-q', 'reload'] if called else [], (shell, listing))
+
+    def test_a_failed_reload_is_said_and_not_fatal(self):
+        for shell in self.each_shell():
+            self.stub('nft', '[ "$1 $2" = "list flowtables" ] && printf "flowtable ft {\\n"; exit 0')
+            self.stub('fw4', 'exit 1')
+            r = self.lib(shell, 'flows_reset; echo rc=$?')
+            self.assertIn('rc=0', r.stdout)
+            self.assertIn('could not empty the firewall', r.stderr)
+
+    def test_called_right_after_the_kill_switch(self):
+        src = (BIN / 'mu300-vpn').read_text()
+        run = src[src.index('    run)'):src.index('    off|stop)')]
+        self.assertLess(run.index('killswitch_on'), run.index('flows_reset'))
+        self.assertLess(run.index('flows_reset'), run.index('ensure_engines'))
+        guard = src[src.index('    guard)'):src.index(';;', src.index('    guard)'))]
+        self.assertIn('killswitch_on && flows_reset', guard)
